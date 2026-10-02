@@ -172,13 +172,22 @@ usage.handle(record)
 | `model_router` / `executor`（scope both，含 image/video 格式） | ✔ | ✘ |
 | `request_interceptor` / `request_lifecycle_plugin` | ✔ | ✘ |
 
-RPC schema 1–3 + 原生 ABI 1，schema 协商取 min(host, 自身)。
+RPC schema 1–6 + 原生 ABI 1，schema 协商取 min(host, 自身=6)。宿主 v8
+（schema 6，`SchemaVersionRawManagementResponse`）起插件管理响应为原始 JSON
+透传、不再被宿主 HTML 转义；schema 3/5 只省略流块拦截的请求体/历史块字段，
+本插件不是流块拦截器故不受影响。`plugin.quiesce`（热重载静默询问）显式实现
+但保持非破坏性——加载失败时宿主会回滚旧实例继续服务，资源收口只在
+`plugin.shutdown`。
 
 ---
 
 ## 5. API 设计
 
 统一前缀 `cpa-usage-manager`。**鉴权仅一层：所有数据接口走宿主管理密钥。**
+
+> 宿主 v8 管理 API 虽把自带路由迁至 `/v8/management`，但插件自定义路由
+> **保留在 `/v0/management`**（宿主文档 management-api-v8.md 明确约定），
+> 本插件的路径前缀不变。
 
 - 管理路由 `/v0/management/plugins/cpa-usage-manager/*` → 宿主管理密钥
 - 资源路由 `/v0/resource/plugins/cpa-usage-manager/*` → 仅 `/console`（SPA HTML 壳，不含数据）

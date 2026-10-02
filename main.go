@@ -97,9 +97,14 @@ type rpcEnvelope struct {
 	Result json.RawMessage   `json:"result,omitempty"`
 	Error  *rpcEnvelopeError `json:"error,omitempty"`
 }
+
+// rpcEnvelopeError 对齐宿主 v8 pluginabi.Error：http_status 让宿主把
+// 插件层失败映射成真实 HTTP 状态码（缺省 500），retryable 标记可重试。
 type rpcEnvelopeError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Retryable  bool   `json:"retryable,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
 }
 
 // ---------- 注册/元数据 ----------
@@ -349,12 +354,15 @@ type rpcUsageRecord struct {
 	Source          string
 	ReasoningEffort string
 	ServiceTier     string
-	RequestedAt     time.Time
-	Latency         time.Duration
-	TTFT            time.Duration
-	Failed          bool
-	Failure         rpcUsageFailure
-	Detail          rpcUsageDetail
+	// ResponseModel 是上游响应声明的模型名（宿主 v8 起上报）；被动行据此
+	// 记 upstream_model，比「Alias≠Model」推断更准。旧宿主不发该字段即为空。
+	ResponseModel string
+	RequestedAt   time.Time
+	Latency       time.Duration
+	TTFT          time.Duration
+	Failed        bool
+	Failure       rpcUsageFailure
+	Detail        rpcUsageDetail
 }
 type rpcUsageFailure struct {
 	StatusCode int
@@ -512,7 +520,12 @@ func okEnvelope(v any) ([]byte, error) {
 }
 
 func errorEnvelope(code, message string) []byte {
-	raw, _ := json.Marshal(rpcEnvelope{OK: false, Error: &rpcEnvelopeError{Code: code, Message: message}})
+	return errorEnvelopeStatus(code, message, 0)
+}
+
+// errorEnvelopeStatus 生成带 HTTP 状态码的错误信封（宿主 v8 起透传给客户端）。
+func errorEnvelopeStatus(code, message string, httpStatus int) []byte {
+	raw, _ := json.Marshal(rpcEnvelope{OK: false, Error: &rpcEnvelopeError{Code: code, Message: message, HTTPStatus: httpStatus}})
 	return raw
 }
 
@@ -615,6 +628,13 @@ func dispatch(method string, body []byte) ([]byte, error) {
 		return interceptAfter(body)
 	case "request.complete":
 		return completeIntercepted(body)
+	case "plugin.quiesce":
+		// 热重载前宿主对旧实例的静默询问（v8 起的 ABI 方法）。必须保持
+		// 非破坏性：加载失败时宿主会 rollback 旧实例继续服务，这里停掉
+		// 任何后台循环都会让回滚后的实例带残；真正的资源收口仍在
+		// plugin.shutdown（cliproxyPluginShutdown）。在途请求由宿主同步
+		// 回调语义自然排空，无需额外处理。
+		return okEnvelope(map[string]any{})
 	case "plugin.shutdown":
 		cliproxyPluginShutdown()
 		return okEnvelope(map[string]any{})
@@ -623,9 +643,19 @@ func dispatch(method string, body []byte) ([]byte, error) {
 	}
 }
 
+// minSchema 把宿主注册请求携带的 schema 版本钳到本插件支持的契约范围。
+// v8 宿主的 schema 6 起管理响应不再被宿主 HTML 转义（SchemaVersionRawManagementResponse），
+// schema 3/5 只省略流块拦截的 OriginalRequest/RequestBody/HistoryChunks——本插件
+// 不是流块拦截器，不受影响。因此上限从 3 提到 6：v8 宿主下声明 6 即可拿到
+// 原始 JSON 透传；旧宿主发更低的版本就按宿主的来；宿主比插件新（>6）时声明
+// 自身上限 6，让宿主按 6 契约处理（声明值高于宿主会被拒绝注册）。
 func minSchema(host uint32) uint32 {
-	if host == 0 || host > 3 {
+	const maxSupported = 6
+	if host == 0 {
 		return 1
+	}
+	if host > maxSupported {
+		return maxSupported
 	}
 	return host
 }
@@ -1922,7 +1952,7 @@ func handleManagement(body []byte) ([]byte, error) {
 	}
 	_, _, api, _ := current()
 	if api == nil {
-		return errorEnvelope("service_unavailable", "插件尚未注册"), nil
+		return errorEnvelopeStatus("service_unavailable", "插件尚未注册", http.StatusServiceUnavailable), nil
 	}
 	rw := newRPCResponseWriter()
 	api.Handler().ServeHTTP(rw, managementRequest(req))
@@ -2472,6 +2502,16 @@ func upstreamOf(alias, model string) string {
 	return ""
 }
 
+// passiveUpstreamModel 归一被动行的上游模型名：宿主 v8 起上报的
+// ResponseModel 是上游响应声明的真名，优先于「Alias≠Model」推断；
+// 与别名相同（直连）或缺失时退回旧推断口径。
+func passiveUpstreamModel(u rpcUsageRecord) string {
+	if rm := strings.TrimSpace(u.ResponseModel); rm != "" && rm != strings.TrimSpace(u.Alias) {
+		return rm
+	}
+	return upstreamOf(u.Alias, u.Model)
+}
+
 // modelCandidates 归并宿主上报的模型名候选：别名、原始模型、去渠道前缀的裸名。
 // 执行器落库常用「渠道/模型」别名，而 usage.handle 上报原始模型，判重需按候选集匹配。
 func modelCandidates(model, alias string) []string {
@@ -2504,7 +2544,7 @@ func usageRecordToRequest(st *store.Store, u rpcUsageRecord) store.Request {
 		// （如 OpenRouter 把 openrouter/ox-alpha 回报为 stealth/ox-alpha），
 		// 直接落库会与执行器路径记录的别名割裂成两个维度值。
 		Model:               service.FirstNonEmpty(u.Alias, u.Model),
-		UpstreamModel:       upstreamOf(u.Alias, u.Model),
+		UpstreamModel:       passiveUpstreamModel(u),
 		Provider:            u.Provider,
 		Source:              store.RedactSource(u.Source),
 		AuthID:              u.AuthID,

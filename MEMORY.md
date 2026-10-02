@@ -19,6 +19,14 @@
 
 ## Discovered durable knowledge
 
+- **2026-10 宿主 v8（CLIProxyAPI 8.0.x）适配结论（对照宿主 main 分支源码核实）**：
+  - **`/v8/management` 只挂宿主自带路由；插件管理/资源路由保留在 `/v0/management`、`/v0/resource/plugins`**（宿主 `internal/api/server_management.go` 的 NoRoute 分发与 `pluginhost/management.go` 的 `managementBasePath` 均未迁）。宿主文档 `docs/management-api-v8.md` 明文「Other plugin-defined HTTP extensions retain their declared /v0/management routes」——**本插件管理路由前缀不需要改**，勿被「v8」误导去改路径。
+  - **插件 ABI schema 已到 6，注册协商是「宿主把自身版本发来、插件回显 ≤ 自身上限」**：插件声明高于宿主会被拒绝注册（registerRPCPlugin 直接报错）。本插件 `minSchema` 上限 3→6。schema 6 的收益是**管理响应原始 JSON 透传、不再被宿主 HTML 转义**（`SchemaVersionRawManagementResponse`）；schema 3/5 只省流块拦截的 OriginalRequest/RequestBody/HistoryChunks（本插件不是流块拦截器，无感）。**保存期 decodeHTMLEntities 与前端 unescapeEntities 双层防御保留**（服务旧宿主，对原始数据无害幂等），勿删。
+  - **`plugin.quiesce`（v8 热重载静默询问）必须保持非破坏性**：加载失败时宿主会 rollback 旧实例继续服务，quiesce 里停后台循环会让回滚实例带残；资源收口只在 plugin.shutdown。返回 unknown_method 宿主也容忍（记 Debug），但显式支持日志干净。
+  - **错误信封 v8 起支持 `http_status`/`retryable` 字段**（pluginabi.Error），宿主把插件层失败映射成真实 HTTP 状态码（缺省 500）。管理面未就绪的 service_unavailable 已带 503（errorEnvelopeStatus）。
+  - **v8 UsageRecord 新增 ResponseModel（上游响应声明的模型名）**：被动行 upstream_model 优先取它（passiveUpstreamModel），比「Alias≠Model」推断准；与别名相同（直连）退回空串。UsageRecord 还有 RequestID/TraceID/SessionID/ResponseServiceTier/Generate 等新字段，requests 表无对应列，未采纳。
+  - **宿主 v8 的 QuotaProvider 插件接口（quota.describe/fetch/reset → `/v8/management/plugins/:id/quota`）语义是「上游凭据（auth 文件）的额度」**，按 AuthIndex/AuthID/Provider 寻址——与本插件按 cum- API Key 计的额度不同构，**不做映射接入**（评估结论，勿再议）。
+
 - **2026-09 性能批四（存储与内存，schema v19）**：
   - **SQLite 部分索引的蕴含判定坑（EXPLAIN 实锤）**：查询 `WHERE status='settled' ORDER BY finished_at DESC` 用不上 `WHERE status IN ('settled','released')` 的部分索引——planner 的蕴含检查推不出「等值 ⇒ IN」，实测退回 `idx_reservations_settled` + `USE TEMP B-TREE FOR ORDER BY`。**排序键索引一律用普通索引**（NULL 行不进排序主体、索引序对任意 WHERE 稳定可用），不要为了省体量上 status 部分索引。钉：TestReservationFinishedAtReads（EXPLAIN 断言走 idx_reservations_finished）。
   - **v19 `reservations.finished_at` 派生列**：「最近预占」与「预占精度」都按 `COALESCE(settled_at, released_at)` 表达式排序无法走索引，精度读数每次重建全量扫至多 2 万行。落库冗余写完结时刻——**settle/release 共 5 个 UPDATE 写入点必须同步维护**（HoldReservation 僵尸清扫/拒绝补救/SettleReservation/ReleaseReservation/releaseStale），漏一处该行就从读数里消失；历史行迁移就地回填。恢复快照 `INSERT INTO main.t SELECT *` 靠 validateSnapshot 的**精确版本一致**校验兜底（版本不同在校验层即拒），加列不引入列数错位新坑。

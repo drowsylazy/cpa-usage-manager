@@ -15,6 +15,8 @@ import (
 // decodeHTMLEntities 还原上游链路可能注入的 HTML 实体。规则语言的合法词表
 // 不含这些序列（& 仅以 && 运算符出现），而面板到插件的某一层一旦把引号/
 // 尖括号转义进存盘数据，规则将永久无法通过编译——保存期统一还原一次。
+// 宿主 v8（插件 schema 6）起管理响应不再 HTML 转义，本防御主要服务旧宿主，
+// 对原始数据是无害幂等（实体形态不是合法词表），保留。
 // strings.NewReplacer 单趟匹配：&amp;lt; 只还原为 &lt;，不会二次展开。
 func decodeHTMLEntities(s string) string {
 	if !strings.Contains(s, "&") {
